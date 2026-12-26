@@ -1,10 +1,12 @@
 name: ci
 
-# Reusable: format, analyze, tests with coverage and the coverage gate.
+# Reusable: format, analyze, tests with coverage and the coverage gate, kit ancestry, serenity_tool check and policy.
 # kind: app  -> one Flutter app at the repo root (gate default 95%)
-# kind: kit  -> the kit workspace; tests every member under packages/ (gate default 100%, packages/*/lib only)
+# kind: kit  -> the kit workspace; tests the members `serenity_tool each` selects (on PRs only the changed ones and
+#               their dependents, all on main; gate default 100%, packages/*/lib only)
 # Flutter comes from `environment.flutter` in the root pubspec.yaml (exact version).
-# Still to come here: kit ancestry step (PLT-15b), `serenity_tool check` base and head (PLT-4a), licence check.
+# Apps whose pubspec has no serenity_* git dependency on github.com/serenityapps/kit skip the kit steps with a notice.
+# Still to come here: licence check (Very Good CLI), conventional PR title, goldens.
 on:
   workflow_call:
     inputs:
@@ -41,6 +43,68 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # base branch for the dual-SHA runs and `each --changed`
+      - name: Kit dependency (app)
+        id: kit
+        if: inputs.kind == 'app'
+        run: |
+          set -euo pipefail
+          n="$(yq '[((.dependencies // {}) * (.dev_dependencies // {})) | to_entries | .[]
+            | select(.key | test("^serenity_")) | select(.value | tag == "!!map") | select(.value.git | tag == "!!map")
+            | .value.git.url] | map(select(test("^https://github.com/serenityapps/kit(\\.git)?$"))) | length' pubspec.yaml)"
+          if [ "$n" -gt 0 ]; then
+            echo "on_kit=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Not on kit yet: only the pre-kit shared repos may supply serenity_* (fail closed on any other source).
+          other="$(yq '[((.dependencies // {}) * (.dev_dependencies // {})) | to_entries | .[]
+            | select(.key | test("^serenity_")) | select(.value | tag == "!!map") | select(.value.git | tag == "!!map")
+            | .value.git.url] | map(select(test("^https://github.com/serenityapps/(design-system|app-core)(\\.git)?$") | not))
+            | .[]' pubspec.yaml)"
+          if [ -n "$other" ]; then
+            echo "::error::serenity_* git dependency from $other: only github.com/serenityapps/kit is allowed"
+            exit 1
+          fi
+          echo "::notice::pubspec.yaml has no serenity_* git dependency on github.com/serenityapps/kit yet; skipping the kit ancestry step and serenity_tool check/policy"
+          echo "on_kit=false" >> "$GITHUB_OUTPUT"
+      # PLATFORM §3.2 (SEC-31): runs before `pub get`, with bash, git and yq only, no kit code; fails closed.
+      - name: Kit ancestry (app)
+        id: ancestry
+        if: inputs.kind == 'app' && steps.kit.outputs.on_kit == 'true'
+        run: |
+          set -euo pipefail
+          kit_url='https://github.com/serenityapps/kit'
+          deps='((.dependencies // {}) * (.dev_dependencies // {})) | to_entries | .[] | select(.key | test("^serenity_"))'
+          lock='.packages // {} | to_entries | .[] | select(.key | test("^serenity_"))'
+          refs="$(yq "$deps | (.value.git.ref // \"missing\")" pubspec.yaml)"
+          urls="$(yq "$deps | (.value.git.url // \"missing\")" pubspec.yaml)"
+          resolved="$(yq "$lock | (.value.description.\"resolved-ref\" // \"missing\")" pubspec.lock)"
+          lock_urls="$(yq "$lock | (.value.description.url // \"missing\")" pubspec.lock)"
+          if [ -z "$refs" ] || [ -z "$resolved" ]; then
+            echo "::error::need at least one serenity_* git ref in pubspec.yaml and one resolved-ref in pubspec.lock"
+            exit 1
+          fi
+          sha="$(printf '%s\n' "$refs" | head -n 1)"
+          while IFS= read -r r; do
+            if ! [[ "$r" =~ ^[0-9a-f]{40}$ ]] || [ "$r" != "$sha" ]; then
+              echo "::error::serenity_* refs and resolved-refs must be one full 40-character SHA; found '$r' and '$sha'"
+              exit 1
+            fi
+          done < <(printf '%s\n%s\n' "$refs" "$resolved")
+          while IFS= read -r u; do
+            if [ "$u" != "$kit_url" ] && [ "$u" != "$kit_url.git" ]; then
+              echo "::error::serenity_* url must be $kit_url, found '$u'"
+              exit 1
+            fi
+          done < <(printf '%s\n%s\n' "$urls" "$lock_urls")
+          git clone --quiet --filter=blob:none --no-checkout "$kit_url" "$RUNNER_TEMP/kit-repo"
+          # Any non-zero exit fails: 1 = not an ancestor, 128 = unknown commit (a PR head only).
+          if ! git -C "$RUNNER_TEMP/kit-repo" merge-base --is-ancestor "$sha" origin/main; then
+            echo "::error::kit $sha is not on kit main (open PR heads and unknown commits can never be pinned)"
+            exit 1
+          fi
+          echo "kit $sha is on main"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Install apt packages
         if: inputs.apt-packages != ''
         env:
@@ -56,6 +120,103 @@ jobs:
         run: flutter --version
       - name: Get packages (locked)
         run: flutter pub get --enforce-lockfile
+      # Dual-SHA (PLATFORM §3.2, SEC-01): head kit, then the base branch's kit with its own tool; the base run takes
+      # the version set (platform.yaml, lock, workflows_sha, templates) from the head (`--versions-from`).
+      - name: serenity_tool check and policy (app)
+        if: inputs.kind == 'app' && steps.kit.outputs.on_kit == 'true'
+        env:
+          HEAD_SHA: ${{ steps.ancestry.outputs.sha }}
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          repo="$RUNNER_TEMP/kit-repo"
+          # The tool of one kit checkout, resolved on its own (pure Dart, pinned by that kit's lock; no Flutter).
+          tool_for() {
+            local kit="$1" dir="$RUNNER_TEMP/tool-$2"
+            cp -r "$kit/packages/serenity_tool" "$dir"
+            cp "$kit/pubspec.lock" "$dir/pubspec.lock"
+            yq -i 'del(.resolution) | del(.dev_dependencies)' "$dir/pubspec.yaml"
+            (cd "$dir" && dart pub get) >&2
+            echo "$dir/bin/serenity_tool.dart"
+          }
+          head="$RUNNER_TEMP/kit-head"
+          git -C "$repo" worktree add --quiet --detach "$head" "$HEAD_SHA"
+          head_tool="$(tool_for "$head" head)"
+          for cmd in check policy; do
+            echo "::group::$cmd (head kit $HEAD_SHA)"
+            dart run "$head_tool" "$cmd" --project . --kit "$head"
+            echo "::endgroup::"
+          done
+          if [ "$EVENT" != pull_request ]; then exit 0; fi
+          base_sha="$(git show "origin/$BASE_REF:pubspec.yaml" | yq '[((.dependencies // {}) * (.dev_dependencies // {}))
+            | to_entries | .[] | select(.key | test("^serenity_")) | select(.value | tag == "!!map")
+            | select(.value.git | tag == "!!map") | select(.value.git.url | test("^https://github.com/serenityapps/kit(\\.git)?$"))
+            | .value.git.ref] | .[0] // ""')"
+          if ! [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::notice::the base branch pins no kit SHA ('$base_sha'); only the head kit judged this PR"
+            exit 0
+          fi
+          if [ "$base_sha" = "$HEAD_SHA" ]; then
+            echo "base and head pin the same kit $HEAD_SHA; a base run would repeat the head run"
+            exit 0
+          fi
+          base="$RUNNER_TEMP/kit-base"
+          git -C "$repo" worktree add --quiet --detach "$base" "$base_sha"
+          base_tool=""
+          if [ -f "$base/packages/serenity_tool/bin/serenity_tool.dart" ]; then
+            base_tool="$(tool_for "$base" base)"
+            if ! dart run "$base_tool" help | grep -q -- '--versions-from'; then base_tool=""; fi
+          fi
+          for cmd in check policy; do
+            echo "::group::$cmd (base kit $base_sha)"
+            if [ -n "$base_tool" ]; then
+              dart run "$base_tool" "$cmd" --project . --kit "$base" --versions-from "$head"
+            else
+              echo "::notice::the base kit's tool predates --versions-from; the head tool runs the base rules (--base-kit)"
+              dart run "$head_tool" "$cmd" --project . --kit "$head" --base-kit "$base"
+            fi
+            echo "::endgroup::"
+          done
+      - name: serenity_tool check and policy (kit)
+        if: inputs.kind == 'kit'
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          tool=packages/serenity_tool/bin/serenity_tool.dart
+          for cmd in check policy; do
+            echo "::group::$cmd (head)"
+            dart run "$tool" "$cmd"
+            echo "::endgroup::"
+          done
+          if [ "$EVENT" != pull_request ]; then exit 0; fi
+          base="$RUNNER_TEMP/kit-base"
+          git worktree add --quiet --detach "$base" "origin/$BASE_REF"
+          base_tool=""
+          if [ -f "$base/packages/serenity_tool/bin/serenity_tool.dart" ]; then
+            dir="$RUNNER_TEMP/tool-base"
+            cp -r "$base/packages/serenity_tool" "$dir"
+            cp "$base/pubspec.lock" "$dir/pubspec.lock"
+            yq -i 'del(.resolution) | del(.dev_dependencies)' "$dir/pubspec.yaml"
+            (cd "$dir" && dart pub get) >&2
+            if dart run "$dir/bin/serenity_tool.dart" help | grep -q -- '--versions-from'; then
+              base_tool="$dir/bin/serenity_tool.dart"
+            fi
+          fi
+          for cmd in check policy; do
+            echo "::group::$cmd (base $BASE_REF)"
+            if [ -n "$base_tool" ]; then
+              dart run "$base_tool" "$cmd" --project . --kit "$base" --versions-from .
+            else
+              echo "::notice::the base branch's tool predates --versions-from; the head tool runs the base rules (--base-kit)"
+              dart run "$tool" "$cmd" --base-kit "$base"
+            fi
+            echo "::endgroup::"
+          done
       - name: Format
         run: |
           set -euo pipefail
@@ -71,11 +232,25 @@ jobs:
         run: flutter test --coverage
       - name: Test (kit members)
         if: inputs.kind == 'kit'
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
+          shopt -s inherit_errexit
           mkdir -p coverage
           : > coverage/lcov.info
-          for dir in packages/*/; do
+          tool=packages/serenity_tool/bin/serenity_tool.dart
+          if [ "$EVENT" = pull_request ]; then
+            members="$(dart run "$tool" each --changed --base "origin/$BASE_REF" --list)"
+          else
+            members="$(dart run "$tool" each --list)"
+          fi
+          members="$(printf '%s\n' "$members" | grep '^packages/' || true)"
+          if [ -z "$members" ]; then
+            echo "::notice::no member changed since origin/$BASE_REF; no member tests to run"
+          fi
+          for dir in $members; do
             name="$(basename "$dir")"
             if [ ! -d "$dir/test" ]; then
               echo "::notice::$name has no tests yet"
