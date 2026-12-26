@@ -1,0 +1,44 @@
+name: test-release
+
+# Reusable: puts the `android-apks` artifact from build-android.yml on the caller's `test-build`
+# pre-release, replacing the previous one. Call it only on push to main, with `contents: write`
+# granted to this job alone. Test builds are throwaway-signed: they can't update each other in place
+# and are never store builds.
+on:
+  workflow_call: {}
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-apks
+          path: apks
+      - name: Replace the test-build pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd apks
+          {
+            echo "Test build of \`${SHA:0:7}\`, made by CI. Not a store release."
+            echo
+            echo "Most phones made since 2017 need the **arm64-v8a** APK."
+            echo "Signed with a throwaway key: uninstall the previous test build before installing this one."
+            echo
+            echo '```'
+            sha256sum ./*.apk | sed 's#\./##'
+            echo '```'
+          } > ../notes.md
+          gh release delete test-build --repo "$REPO" --cleanup-tag --yes || true
+          gh release create test-build --repo "$REPO" --prerelease --target "$SHA" \
+            --title "Test build ${SHA:0:7}" --notes-file ../notes.md ./*.apk
