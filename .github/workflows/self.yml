@@ -1,0 +1,15 @@
+name: self
+
+# CI of this repo: lints its own workflows (stub until PLT-16e).
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  lint:
+    uses: ./.github/workflows/lint-workflows.yml
+    permissions:
+      contents: read

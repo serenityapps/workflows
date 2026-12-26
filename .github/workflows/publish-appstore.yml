@@ -1,0 +1,17 @@
+name: publish-appstore
+
+# Stub (PLATFORM §4, ARC-75): callers can reference it from day one. PLT-16e replaces the body.
+on:
+  workflow_call:
+    inputs:
+      lane: {type: string, default: testflight}
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "not built yet (PLT-16e)"
