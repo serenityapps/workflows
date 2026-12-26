@@ -1,0 +1,94 @@
+name: build-android
+
+# Reusable: builds release APKs, one per ABI, and uploads them as the `android-apks` artifact.
+# sign: throwaway  -> re-signed with a key generated in this job and never stored (test builds only)
+# sign: none       -> left as Flutter builds them (debug-signed release, for CI checks)
+on:
+  workflow_call:
+    inputs:
+      sign:
+        description: throwaway or none
+        type: string
+        default: none
+      flutter-version:
+        type: string
+        default: '3.50.4'
+      app-path:
+        description: Folder of the Flutter app inside the caller's repo
+        type: string
+        default: '.'
+    outputs:
+      apk-arm64-kb:
+        description: Size of the arm64-v8a APK in KB
+        value: ${{ jobs.build.outputs.apk-arm64-kb }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      apk-arm64-kb: ${{ steps.collect.outputs.apk-arm64-kb }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.app-path }}
+    steps:
+      - name: Check inputs
+        working-directory: ${{ github.workspace }}
+        env:
+          SIGN: ${{ inputs.sign }}
+        run: |
+          case "$SIGN" in throwaway|none) ;; *) echo "::error::sign must be throwaway or none, got '$SIGN'"; exit 1 ;; esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: ${{ inputs.flutter-version }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - name: Build release APKs
+        run: flutter build apk --release --split-per-abi --split-debug-info=build/symbols
+      - name: Sign with a throwaway key
+        if: inputs.sign == 'throwaway'
+        run: |
+          set -euo pipefail
+          tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          pass="$(openssl rand -hex 24)"
+          keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/throwaway.jks" -alias test \
+            -keyalg RSA -keysize 3072 -validity 30 -storepass "$pass" -keypass "$pass" \
+            -dname "CN=serenityapps test build (throwaway)"
+          for apk in build/app/outputs/flutter-apk/app-*-release.apk; do
+            "$tools/apksigner" sign --ks "$RUNNER_TEMP/throwaway.jks" --ks-key-alias test \
+              --ks-pass "pass:$pass" --key-pass "pass:$pass" "$apk"
+            "$tools/apksigner" verify --print-certs "$apk" | grep -q "throwaway"
+          done
+          rm -f "$RUNNER_TEMP/throwaway.jks"
+      - name: Collect APKs
+        id: collect
+        run: |
+          set -euo pipefail
+          name="$(grep -m1 '^name:' pubspec.yaml | awk '{print $2}')"
+          version="$(grep -m1 '^version:' pubspec.yaml | awk '{print $2}' | cut -d+ -f1)"
+          mkdir -p "$RUNNER_TEMP/apks"
+          for apk in build/app/outputs/flutter-apk/app-*-release.apk; do
+            abi="$(basename "$apk" | sed -E 's/^app-(.*)-release\.apk$/\1/')"
+            cp "$apk" "$RUNNER_TEMP/apks/${name}-${version}-${abi}.apk"
+          done
+          ls -l "$RUNNER_TEMP/apks"
+          kb=$(( $(stat -c %s build/app/outputs/flutter-apk/app-arm64-v8a-release.apk) / 1024 ))
+          echo "apk-arm64-kb=$kb" >> "$GITHUB_OUTPUT"
+          echo "arm64-v8a APK: ${kb} KB" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-apks
+          path: ${{ runner.temp }}/apks/*.apk
+          if-no-files-found: error
+          retention-days: 14
