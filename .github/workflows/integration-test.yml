@@ -1,16 +1,37 @@
 name: integration-test
 
-# Stub (PLATFORM §4, ARC-75): callers can reference it from day one. PLT-16c replaces the body.
+# Reusable (PLATFORM §4, PLT-16c): runs the app's integration_test/ on an Android emulator once per locale and
+# uploads the screenshots as the `integration-screenshots` artifact (pseudo-locale screenshots are artifacts only,
+# never store screenshots).
+#
+# Contract with the app's tests:
+# - every integration_test/*_test.dart (not under integration_test/system_events/) runs through `flutter drive` once
+#   per locale, with --dart-define=SERENITY_LOCALE=<tag> (en, pt, es, en-XA, ar-XB, ...); the test applies the
+#   locale itself (e.g. `UnitsApp(locale: ...)`)
+# - `IntegrationTestWidgetsFlutterBinding.takeScreenshot('<name>')` lands in the artifact as <locale>/<name>.png
+#   (on Android call `binding.convertFlutterSurfaceToImage()` first); this workflow writes the driver
+# - system-events: true runs integration_test/system_events/phase1_test.dart, then host-side triggers as root
+#   (package replaced, time zone, time set, boot completed, device idle), then phase2_test.dart (SE-09, SE-114)
+# - no integration_test/ directory: passes with a notice
 on:
   workflow_call:
     inputs:
       api-level: {type: number, default: 34}
-      locales: {type: string, default: 'en pt es'}
+      locales:
+        description: Space-separated locales; empty takes serenity.yaml `locales` (else en)
+        type: string
+        default: ''
       pseudo-locales: {type: string, default: 'en-XA ar-XB'}
       app-path: {type: string, default: '.'}
       system-events: {type: boolean, default: false}
-      runner: {type: string, default: flutter}
-      ios-simulator: {type: boolean, default: false}
+      runner:
+        description: flutter (patrol only after an org ADR)
+        type: string
+        default: flutter
+      ios-simulator:
+        description: Also run the tests on an iOS simulator (for Swift parts)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,6 +39,255 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 45
+    outputs:
+      has-tests: ${{ steps.plan.outputs.has-tests }}
+      locales: ${{ steps.plan.outputs.locales }}
+      tests: ${{ steps.plan.outputs.tests }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.app-path }}
     steps:
-      - run: echo "not built yet (PLT-16c)"
+      - name: Check inputs
+        working-directory: ${{ github.workspace }}
+        env:
+          RUNNER_KIND: ${{ inputs.runner }}
+          API: ${{ inputs.api-level }}
+        run: |
+          set -euo pipefail
+          case "$RUNNER_KIND" in
+            flutter) ;;
+            patrol) echo "::error::runner patrol needs an org ADR first (PLATFORM §4)"; exit 1 ;;
+            *) echo "::error::runner must be flutter, got '$RUNNER_KIND'"; exit 1 ;;
+          esac
+          if ! [[ "$API" =~ ^[0-9]+$ ]] || [ "$API" -lt 24 ]; then echo "::error::api-level must be 24 or higher"; exit 1; fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Plan
+        id: plan
+        env:
+          LOCALES_IN: ${{ inputs.locales }}
+          PSEUDO: ${{ inputs.pseudo-locales }}
+          SYSTEM_EVENTS: ${{ inputs.system-events }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit nullglob
+          tests=()
+          for t in integration_test/*_test.dart; do tests+=("$t"); done
+          if [ ! -d integration_test ] || { [ "${#tests[@]}" -eq 0 ] && [ "$SYSTEM_EVENTS" != true ]; }; then
+            echo "::notice::no integration_test/*_test.dart in the app yet; integration run skipped"
+            echo "has-tests=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          locales="$LOCALES_IN"
+          if [ -z "$locales" ] && [ -f serenity.yaml ]; then locales="$(yq '.locales // [] | join(" ")' serenity.yaml)"; fi
+          locales="$(printf '%s %s' "${locales:-en}" "$PSEUDO" | xargs -n1 | awk '!seen[$0]++' | xargs)"
+          for l in $locales; do
+            if ! [[ "$l" =~ ^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$ ]]; then echo "::error::'$l' is not a locale tag"; exit 1; fi
+          done
+          options='-no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim'
+          if [ -f pubspec.lock ] && [ "$(yq '(.packages // {}) | has("serenity_camera") or has("serenity_mic")' pubspec.lock)" = true ]; then
+            options="$options -camera-back emulated"   # audio stays on (SE-C4)
+          else
+            options="$options -camera-back none -noaudio"
+          fi
+          pkg=''
+          if [ "$SYSTEM_EVENTS" = true ]; then
+            for f in integration_test/system_events/phase1_test.dart integration_test/system_events/phase2_test.dart; do
+              [ -f "$f" ] || { echo "::error::system-events: true needs $f"; exit 1; }
+            done
+            pkg="$(yq '.id // ""' serenity.yaml 2>/dev/null || true)"
+            [[ "$pkg" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ ]] || { echo "::error::system-events needs serenity.yaml id"; exit 1; }
+          fi
+          {
+            echo "has-tests=true"
+            echo "locales=$locales"
+            echo "tests=${tests[*]}"
+            echo "emulator-options=$options"
+            echo "package=$pkg"
+          } >> "$GITHUB_OUTPUT"
+          echo "locales: $locales"
+          echo "tests: ${tests[*]:-none}"
+          echo "emulator options: $options"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.plan.outputs.has-tests == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        if: steps.plan.outputs.has-tests == 'true'
+        with:
+          flutter-version-file: ${{ inputs.app-path }}/pubspec.yaml
+          cache: true
+      - name: Get packages (locked)
+        if: steps.plan.outputs.has-tests == 'true'
+        run: flutter pub get --enforce-lockfile
+      - name: Write the screenshot driver and the run script
+        if: steps.plan.outputs.has-tests == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p test_driver
+          cat > test_driver/serenity_integration_driver.dart <<'DART'
+          // Written by serenityapps/workflows integration-test.yml; not part of the app.
+          import 'dart:io';
+
+          import 'package:integration_test/integration_test_driver_extended.dart';
+
+          Future<void> main() => integrationDriver(
+            onScreenshot: (name, bytes, [args]) async {
+              final dir = Platform.environment['SERENITY_SCREENSHOT_DIR'] ?? 'build/screenshots';
+              final file = File('$dir/$name.png');
+              await file.parent.create(recursive: true);
+              await file.writeAsBytes(bytes);
+              return true;
+            },
+          );
+          DART
+          # android-emulator-runner runs each line of `script` on its own, so the run lives in one bash file.
+          cat > "$RUNNER_TEMP/integration.sh" <<'BASH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          device=emulator-5554
+          shots="$RUNNER_TEMP/screenshots"
+          driver=test_driver/serenity_integration_driver.dart
+          drive() { # drive <target> <locale> <screenshot dir>
+            echo "::group::$1 ($2)"
+            SERENITY_SCREENSHOT_DIR="$3" flutter drive -d "$device" --no-pub --driver "$driver" --target "$1" \
+              --dart-define=SERENITY_LOCALE="$2"
+            echo "::endgroup::"
+          }
+          adb -s "$device" wait-for-device
+          for loc in $LOCALES; do
+            for t in $TESTS; do drive "$t" "$loc" "$shots/$loc"; done
+          done
+          if [ "$SYSTEM_EVENTS" = true ]; then
+            first="${LOCALES%% *}"
+            drive integration_test/system_events/phase1_test.dart "$first" "$shots/system-events"
+            echo "::group::host-side system events ($PACKAGE)"
+            adb -s "$device" root && sleep 3 && adb -s "$device" wait-for-device
+            adb -s "$device" shell input keyevent KEYCODE_HOME
+            adb -s "$device" shell am kill "$PACKAGE" || true   # not force-stop: a stopped app gets no broadcasts
+            adb -s "$device" install -r build/app/outputs/flutter-apk/app-debug.apk   # MY_PACKAGE_REPLACED
+            adb -s "$device" shell cmd alarm set-timezone Asia/Kathmandu             # TIMEZONE_CHANGED
+            adb -s "$device" shell settings put global auto_time 0
+            adb -s "$device" shell date "$(date -u -d '+1 hour' +%m%d%H%M%Y.%S)"     # TIME_SET
+            adb -s "$device" shell am broadcast -a android.intent.action.BOOT_COMPLETED -p "$PACKAGE"
+            adb -s "$device" shell dumpsys deviceidle force-idle
+            adb -s "$device" shell dumpsys deviceidle unforce
+            echo "::endgroup::"
+            drive integration_test/system_events/phase2_test.dart "$first" "$shots/system-events"
+          fi
+          BASH
+          chmod +x "$RUNNER_TEMP/integration.sh"
+      - name: Enable KVM
+        if: steps.plan.outputs.has-tests == 'true'
+        working-directory: ${{ github.workspace }}
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # google_apis, never google_apis_playstore: adb root is needed for the system-events phase (SE-114).
+      - name: Run on the emulator
+        if: steps.plan.outputs.has-tests == 'true'
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          LOCALES: ${{ steps.plan.outputs.locales }}
+          TESTS: ${{ steps.plan.outputs.tests }}
+          SYSTEM_EVENTS: ${{ inputs.system-events }}
+          PACKAGE: ${{ steps.plan.outputs.package }}
+        with:
+          api-level: ${{ inputs.api-level }}
+          target: google_apis
+          arch: x86_64
+          emulator-options: ${{ steps.plan.outputs.emulator-options }}
+          disable-animations: true
+          working-directory: ${{ inputs.app-path }}
+          script: bash "$RUNNER_TEMP/integration.sh"
+      - name: Screenshots summary
+        if: always() && steps.plan.outputs.has-tests == 'true'
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/screenshots"
+          {
+            echo "### Integration screenshots"
+            if [ -d "$dir" ]; then
+              for d in "$dir"/*/; do echo "- $(basename "$d"): $(find "$d" -name '*.png' | wc -l) screenshot(s)"; done
+            else
+              echo "none"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -d "$dir" ]; then (cd "$dir" && find . -name '*.png' -printf '%P %s bytes\n' | sort); fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.plan.outputs.has-tests == 'true'
+        with:
+          name: integration-screenshots
+          path: ${{ runner.temp }}/screenshots
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Same tests on an iOS simulator, after the Android run, for apps with Swift parts.
+  ios-simulator:
+    needs: run
+    if: inputs.ios-simulator && needs.run.outputs.has-tests == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: ${{ inputs.app-path }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version-file: ${{ inputs.app-path }}/pubspec.yaml
+          cache: true
+      - name: Get packages (locked)
+        run: flutter pub get --enforce-lockfile
+      - name: Run on a simulator
+        env:
+          LOCALES: ${{ needs.run.outputs.locales }}
+          TESTS: ${{ needs.run.outputs.tests }}
+        run: |
+          set -euo pipefail
+          mkdir -p test_driver
+          cat > test_driver/serenity_integration_driver.dart <<'DART'
+          // Written by serenityapps/workflows integration-test.yml; not part of the app.
+          import 'dart:io';
+
+          import 'package:integration_test/integration_test_driver_extended.dart';
+
+          Future<void> main() => integrationDriver(
+            onScreenshot: (name, bytes, [args]) async {
+              final dir = Platform.environment['SERENITY_SCREENSHOT_DIR'] ?? 'build/screenshots';
+              final file = File('$dir/$name.png');
+              await file.parent.create(recursive: true);
+              await file.writeAsBytes(bytes);
+              return true;
+            },
+          );
+          DART
+          udid="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devs = [d for rt, ds in json.load(sys.stdin)["devices"].items() if "iOS" in rt for d in ds]
+          phones = [d for d in devs if d["name"].startswith("iPhone")]
+          print((phones or devs)[-1]["udid"])')"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          for loc in $LOCALES; do
+            for t in $TESTS; do
+              echo "::group::$t ($loc)"
+              SERENITY_SCREENSHOT_DIR="$RUNNER_TEMP/screenshots/$loc" flutter drive -d "$udid" --no-pub \
+                --driver test_driver/serenity_integration_driver.dart --target "$t" --dart-define=SERENITY_LOCALE="$loc"
+              echo "::endgroup::"
+            done
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: integration-screenshots-ios
+          path: ${{ runner.temp }}/screenshots
+          if-no-files-found: warn
+          retention-days: 14
