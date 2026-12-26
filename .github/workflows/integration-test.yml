@@ -218,6 +218,7 @@ jobs:
               echo "none"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ -d "$dir" ]; then (cd "$dir" && find . -name '*.png' -printf '%P %s bytes\n' | sort); fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.plan.outputs.has-tests == 'true'
         with:
