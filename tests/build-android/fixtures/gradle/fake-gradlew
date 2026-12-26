@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stands in for ./gradlew in tests/build-android/run.sh: prints $FAKE_OUTPUT and exits with $FAKE_RC.
+[ -n "${FAKE_OUTPUT:-}" ] && cat "$FAKE_OUTPUT"
+exit "${FAKE_RC:-0}"

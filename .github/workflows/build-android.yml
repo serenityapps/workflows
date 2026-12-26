@@ -1,8 +1,17 @@
 name: build-android
 
-# Reusable: builds release APKs, one per ABI, and uploads them as the `android-apks` artifact.
+# Reusable: builds release APKs, one per ABI, checks them, and uploads them as the `android-apks` artifact.
 # sign: throwaway  -> re-signed with a key generated in this job and never stored (test builds only)
 # sign: none       -> left as Flutter builds them (debug-signed release, for CI checks)
+#
+# Checks (PLATFORM §3.3, §4, §6; PLT-16a), each failing closed:
+# - forbidden native: `./gradlew :app:dependencies --configuration releaseRuntimeClasspath` against the union of the
+#   head's and the base's kit `policy.yaml forbidden_native.android` (SEC-32, SEC-34)
+# - permissions: `aapt2 dump permissions` of every APK equals the <uses-permission> set in the app's
+#   AndroidManifest.xml, which `serenity_tool sync` writes from serenity.yaml (the effective set, ARC-12)
+# - exported components: only MainActivity, Quick Settings tiles and AppWidgetProviders are exported (SEC-08)
+# - size budget: arm64-v8a APK <= serenity.yaml `size_budget_kb.apk_arm64` (skipped with a notice while unset)
+# tests/build-android/ runs these step scripts against fixtures (self.yml).
 on:
   workflow_call:
     inputs:
@@ -11,8 +20,9 @@ on:
         type: string
         default: none
       flutter-version:
+        description: Flutter version; empty takes environment.flutter from the app's pubspec.yaml
         type: string
-        default: '3.50.4'
+        default: ''
       app-path:
         description: Folder of the Flutter app inside the caller's repo
         type: string
@@ -28,7 +38,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     outputs:
       apk-arm64-kb: ${{ steps.collect.outputs.apk-arm64-kb }}
     defaults:
@@ -44,23 +54,83 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # the base branch's policy.yaml or kit pin (base ∪ head)
+      # Kit repo: policy.yaml at the root, base from origin/<base>. App: policy.yaml at the kit SHA the head pubspec
+      # pins, and on PRs also at the SHA the base branch's pubspec pins (anonymous blobless kit clone). Fails closed
+      # when no list can be read.
+      - name: Forbidden native list (base ∪ head)
+        id: forbidden
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          out="$RUNNER_TEMP/forbidden-android.txt"
+          kit_url='https://github.com/serenityapps/kit'
+          list() { yq '.forbidden_native.android // [] | .[]'; }
+          kit_sha() {
+            yq '[((.dependencies // {}) * (.dev_dependencies // {})) | to_entries | .[]
+              | select(.key | test("^serenity_")) | select(.value | tag == "!!map") | select(.value.git | tag == "!!map")
+              | select(.value.git.url | test("^https://github.com/serenityapps/kit(\\.git)?$")) | .value.git.ref] | .[0] // ""'
+          }
+          base=''
+          if [ -f "$GITHUB_WORKSPACE/policy.yaml" ] && [ -f "$GITHUB_WORKSPACE/platform.yaml" ]; then
+            echo "kit repo: policy.yaml at the root"
+            head="$(list < "$GITHUB_WORKSPACE/policy.yaml")"
+            if [ "$EVENT" = pull_request ]; then
+              base="$(git -C "$GITHUB_WORKSPACE" show "origin/$BASE_REF:policy.yaml" | list)"
+            fi
+          else
+            head_sha="$(kit_sha < pubspec.yaml)"
+            if ! [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::pubspec.yaml pins no serenity_* kit SHA ('$head_sha'), so there is no policy.yaml forbidden_native list to judge the build by"
+              exit 1
+            fi
+            repo="$RUNNER_TEMP/kit-policy"
+            git clone --quiet --filter=blob:none --no-checkout "${KIT_URL:-$kit_url}" "$repo"
+            echo "app: policy.yaml at kit $head_sha"
+            head="$(git -C "$repo" show "$head_sha:policy.yaml" | list)"
+            if [ "$EVENT" = pull_request ]; then
+              base_sha="$(git show "origin/$BASE_REF:./pubspec.yaml" | kit_sha)"
+              if [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "base: policy.yaml at kit $base_sha"
+                base="$(git -C "$repo" show "$base_sha:policy.yaml" | list)"
+              else
+                echo "::notice::the base branch pins no kit SHA; the head's forbidden_native list alone judges this build"
+              fi
+            fi
+          fi
+          printf '%s\n%s\n' "$head" "$base" | sed '/^$/d' | sort -u > "$out"
+          if [ ! -s "$out" ]; then
+            echo "::error::forbidden_native.android is empty in both the head and the base policy.yaml"
+            exit 1
+          fi
+          echo "forbidden groups ($(wc -l < "$out")):"
+          cat "$out"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
       - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        if: inputs.flutter-version == ''
+        with:
+          flutter-version-file: ${{ inputs.app-path }}/pubspec.yaml
+          cache: true
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        if: inputs.flutter-version != ''
         with:
           flutter-version: ${{ inputs.flutter-version }}
           channel: stable
           cache: true
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
       - name: Build release APKs
         run: flutter build apk --release --split-per-abi --split-debug-info=build/symbols
       - name: Sign with a throwaway key
         if: inputs.sign == 'throwaway'
         run: |
           set -euo pipefail
-          tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
           pass="$(openssl rand -hex 24)"
           keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/throwaway.jks" -alias test \
             -keyalg RSA -keysize 3072 -validity 30 -storepass "$pass" -keypass "$pass" \
@@ -68,7 +138,8 @@ jobs:
           for apk in build/app/outputs/flutter-apk/app-*-release.apk; do
             "$tools/apksigner" sign --ks "$RUNNER_TEMP/throwaway.jks" --ks-key-alias test \
               --ks-pass "pass:$pass" --key-pass "pass:$pass" "$apk"
-            "$tools/apksigner" verify --print-certs "$apk" | grep -q "throwaway"
+            certs="$("$tools/apksigner" verify --print-certs "$apk")"
+            grep -q "throwaway" <<< "$certs"
           done
           rm -f "$RUNNER_TEMP/throwaway.jks"
       - name: Collect APKs
@@ -86,6 +157,198 @@ jobs:
           kb=$(( $(stat -c %s build/app/outputs/flutter-apk/app-arm64-v8a-release.apk) / 1024 ))
           echo "apk-arm64-kb=$kb" >> "$GITHUB_OUTPUT"
           echo "arm64-v8a APK: ${kb} KB" >> "$GITHUB_STEP_SUMMARY"
+      # Effective permissions (ARC-12) and exported components (SEC-08) of every APK.
+      - name: Permissions and exported components
+        id: manifest
+        shell: python3 {0}
+        env:
+          APK_DIR: ${{ runner.temp }}/apks
+          MANIFEST: android/app/src/main/AndroidManifest.xml
+        run: |
+          import glob, os, re, subprocess, sys
+          import xml.etree.ElementTree as ET
+
+          A = "{http://schemas.android.com/apk/res/android}"
+          T = "{http://schemas.android.com/tools}"
+          problems = 0
+
+          def error(msg):
+              global problems
+              problems += 1
+              print(f"::error::{msg}")
+
+          def tool(env, pattern):
+              if os.environ.get(env):
+                  return os.environ[env]
+              home = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or ""
+              found = sorted(glob.glob(os.path.join(home, pattern)),
+                             key=lambda p: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", p)])
+              if not found:
+                  sys.exit(f"::error::{env}: nothing matches $ANDROID_HOME/{pattern}")
+              return found[-1]
+
+          def run(cmd):
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              if r.returncode != 0:
+                  sys.exit(f"::error::{' '.join(cmd)} exited {r.returncode}: {r.stderr.strip()[-2000:]}")
+              return r.stdout
+
+          aapt2 = tool("AAPT2", "build-tools/*/aapt2")
+          apkanalyzer = tool("APKANALYZER", "cmdline-tools/latest/bin/apkanalyzer")
+
+          # Expected: the app manifest's <uses-permission> lines (sync writes the effective set there; check keeps it
+          # in step with serenity.yaml). tools:node="remove" lines (serenity.yaml android.remove) must be absent.
+          manifest = os.environ["MANIFEST"]
+          expected, removed = {}, set()
+          for el in ET.parse(manifest).getroot():
+              if el.tag in ("uses-permission", "uses-permission-sdk-23"):
+                  name = el.get(A + "name")
+                  if el.get(T + "node") == "remove":
+                      removed.add(name)
+                  else:
+                      expected[name] = el.get(A + "maxSdkVersion")
+          print(f"expected permissions from {manifest}: {sorted(expected) or 'none'}")
+
+          line = re.compile(r"^(uses-permission(?:-sdk-23)?): name='([^']+)'(?: maxSdkVersion='(\d+)')?")
+          apks = sorted(glob.glob(os.path.join(os.environ["APK_DIR"], "*.apk")))
+          if not apks:
+              sys.exit("::error::no APKs to check")
+          for apk in apks:
+              base = os.path.basename(apk)
+              dump = run([aapt2, "dump", "permissions", apk])
+              pkg, used, declared = None, {}, set()
+              for raw in dump.splitlines():
+                  raw = raw.strip()
+                  if raw.startswith("package:"):
+                      pkg = raw.split(":", 1)[1].strip()
+                  elif raw.startswith("permission:"):
+                      declared.add(raw.split(":", 1)[1].strip())
+                  elif m := line.match(raw):
+                      used[m.group(2)] = m.group(3)
+                  elif raw:
+                      print(f"{base}: aapt2 line not understood, kept for review: {raw}")
+              if not pkg:
+                  error(f"{base}: aapt2 dump permissions printed no package line")
+                  continue
+              # androidx.core declares and uses this signature permission for its own dynamic receivers.
+              own = f"{pkg}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+              for d in sorted(declared - {own}):
+                  error(f"{base}: declares <permission> {d}; only {own} (androidx.core) is expected")
+              used.pop(own, None)
+              for name in sorted(set(used) - set(expected)):
+                  hint = " (release builds must not reach the network: ANTI-FEATURES 19)" if name == "android.permission.INTERNET" else ""
+                  error(f"{base}: {name} is in the APK but not in the effective set; a plugin added it. Declare it in "
+                        f"serenity.yaml or remove it with android.remove.permissions{hint}")
+              for name in sorted(set(expected) - set(used)):
+                  error(f"{base}: {name} is in the effective set but not in the APK")
+              for name in sorted(set(expected) & set(used)):
+                  if expected[name] != used[name]:
+                      error(f"{base}: {name} maxSdkVersion is {used[name]} in the APK, {expected[name]} in the manifest")
+              for name in sorted(removed & set(used)):
+                  error(f"{base}: {name} has tools:node=\"remove\" but is still in the APK")
+              print(f"{base}: uses-permission {sorted(used) or 'none'} (+ {own})")
+
+              # Exported components of the merged manifest.
+              root = ET.fromstring(run([apkanalyzer, "manifest", "print", apk]))
+              app = root.find("application")
+              exported = []
+              for el in (app if app is not None else []):
+                  if el.tag not in ("activity", "activity-alias", "service", "receiver", "provider"):
+                      continue
+                  value = (el.get(A + "exported") or "").lower()
+                  has_filter = el.find("intent-filter") is not None
+                  if value in ("true", "-1", "0xffffffff") or (value == "" and has_filter):
+                      exported.append(el)
+              for el in exported:
+                  name, perm = el.get(A + "name"), el.get(A + "permission")
+                  actions = {a.get(A + "name") for f in el.findall("intent-filter") for a in f.findall("action")}
+                  categories = {c.get(A + "name") for f in el.findall("intent-filter") for c in f.findall("category")}
+                  if el.tag == "activity" and name == f"{pkg}.MainActivity" and \
+                          "android.intent.action.MAIN" in actions and "android.intent.category.LAUNCHER" in categories:
+                      why = "launcher activity"
+                  elif el.tag == "service" and perm == "android.permission.BIND_QUICK_SETTINGS_TILE":
+                      why = "Quick Settings tile"
+                  elif el.tag == "receiver" and "android.appwidget.action.APPWIDGET_UPDATE" in actions:
+                      why = "AppWidgetProvider"
+                  elif perm == "android.permission.DUMP":
+                      # Only the shell and the system hold DUMP (androidx.profileinstaller's ProfileInstallReceiver).
+                      why = "guarded by android.permission.DUMP (system and adb only)"
+                  else:
+                      error(f"{base}: {el.tag} {name} is exported; only MainActivity, Quick Settings tiles and "
+                            f"AppWidgetProviders may be (SEC-08). Remove it with serenity.yaml android.remove.components")
+                      continue
+                  print(f"{base}: exported {el.tag} {name}: {why}")
+
+          if problems:
+              sys.exit(f"::error::{problems} permission/exported problem(s)")
+          print("permissions match the effective set; exported components are allowed")
+      - name: Size budget
+        id: size
+        env:
+          KB: ${{ steps.collect.outputs.apk-arm64-kb }}
+        run: |
+          set -euo pipefail
+          budget=''
+          if [ -f serenity.yaml ]; then budget="$(yq '.size_budget_kb.apk_arm64 // ""' serenity.yaml)"; fi
+          if [ -z "$budget" ]; then
+            echo "::notice::serenity.yaml sets no size_budget_kb.apk_arm64 yet; arm64-v8a APK is ${KB} KB, size check skipped"
+            exit 0
+          fi
+          if ! [[ "$budget" =~ ^[0-9]+$ ]]; then
+            echo "::error::size_budget_kb.apk_arm64 must be a whole number of KB, got '$budget'"
+            exit 1
+          fi
+          if [ "$KB" -gt "$budget" ]; then
+            echo "::error::arm64-v8a APK is ${KB} KB, over the ${budget} KB budget in serenity.yaml"
+            exit 1
+          fi
+          echo "arm64-v8a APK ${KB} KB within the ${budget} KB budget" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Forbidden native dependencies
+        id: native-grep
+        working-directory: ${{ inputs.app-path }}/android
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          forbidden="$RUNNER_TEMP/forbidden-android.txt"
+          deps="$RUNNER_TEMP/release-runtime-classpath.txt"
+          if [ ! -s "$forbidden" ]; then
+            echo "::error::no forbidden list at $forbidden"
+            exit 1
+          fi
+          rc=0
+          ./gradlew --no-daemon --console=plain :app:dependencies --configuration releaseRuntimeClasspath > "$deps" 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            tail -n 60 "$deps"
+            echo "::error::gradlew exited $rc; the forbidden-native check fails closed"
+            exit 1
+          fi
+          if ! grep -q '^releaseRuntimeClasspath' "$deps" || ! grep -qE '^[+\\]--- ' "$deps"; then
+            cat "$deps"
+            echo "::error::gradlew printed no releaseRuntimeClasspath tree; the forbidden-native check fails closed"
+            exit 1
+          fi
+          # group:artifact of every external module in the tree (project deps have no group, so they drop out).
+          coords="$(sed -nE 's/^[| +\\-]*[+\\]--- //p' "$deps" | { grep -oE '^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+' || true; } | sort -u)"
+          echo "$(printf '%s\n' "$coords" | sed '/^$/d' | wc -l) external modules in releaseRuntimeClasspath"
+          hits=0
+          while IFS= read -r f; do
+            matched="$(printf '%s\n' "$coords" | awk -F: -v f="$f" '
+              NF < 2 { next }
+              index(f, ":") > 0 { if (index($1 ":" $2, f) == 1) print; next }
+              $1 == f || index($1, f ".") == 1 { print }')"
+            if [ -n "$matched" ]; then
+              hits=$((hits + 1))
+              while IFS= read -r m; do
+                echo "::error::forbidden native dependency $m (forbidden_native.android: $f)"
+                grep -nF -- "$m:" "$deps" | head -n 3 || true
+              done <<< "$matched"
+            fi
+          done < "$forbidden"
+          if [ "$hits" -gt 0 ]; then
+            echo "::error::$hits forbidden group(s) in releaseRuntimeClasspath (PLATFORM §3.3)"
+            exit 1
+          fi
+          echo "no forbidden native dependency in releaseRuntimeClasspath"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-apks

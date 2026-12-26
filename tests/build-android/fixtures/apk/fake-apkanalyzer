@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stands in for apkanalyzer: `manifest print <apk>` prints $FAKE_MANIFEST.
+[ "$1 $2" = "manifest print" ] || { echo "unexpected: $*" >&2; exit 2; }
+cat "$FAKE_MANIFEST"

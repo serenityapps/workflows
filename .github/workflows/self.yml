@@ -1,6 +1,7 @@
 name: self
 
-# CI of this repo: lints its own workflows (stub until PLT-16e).
+# CI of this repo: lints its own workflows (stub until PLT-16e) and runs the build-android check steps against
+# fixtures (PLT-16a).
 on:
   pull_request:
   push:
@@ -13,3 +14,39 @@ jobs:
     uses: ./.github/workflows/lint-workflows.yml
     permissions:
       contents: read
+
+  # The step scripts of build-android.yml, read with yq, against fixture Gradle trees, aapt2/apkanalyzer output and
+  # kit policies (fails closed, base ∪ head).
+  build-android-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: tests/build-android/run.sh
+
+  # The forbidden-native step on a real `flutter create` app, then with com.google.firebase:firebase-analytics.
+  build-android-gradle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: '3.50.4'
+          channel: stable
+          cache: true
+      - name: Fixture app
+        run: flutter create --org org.example --project-name fixture --platforms android "$RUNNER_TEMP/fixture"
+      - run: tests/build-android/gradle.sh "$RUNNER_TEMP/fixture"

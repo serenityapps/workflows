@@ -1,0 +1,9 @@
+> Task :app:dependencies
+
+------------------------------------------------------------
+Project ':app'
+------------------------------------------------------------
+
+No configuration named releaseRuntimeClasspath.
+
+BUILD SUCCESSFUL in 2s

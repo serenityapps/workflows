@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stands in for aapt2: `dump permissions <apk>` prints $FAKE_PERMS.
+[ "$1 $2" = "dump permissions" ] || { echo "unexpected: $*" >&2; exit 2; }
+cat "$FAKE_PERMS"
