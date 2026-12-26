@@ -5,7 +5,7 @@ Apps call them by commit SHA, never by branch or tag.
 
 | Workflow | What it does |
 | --- | --- |
-| `ci.yml` | Format, analyze, tests with coverage and the coverage gate. `kind: app` for an app, `kind: kit` for the kit workspace (tests every member). |
+| `ci.yml` | Format, analyze, tests with coverage and the coverage gate, `serenity_tool check` and `policy` (head kit, then the base branch's kit with its own tool). `kind: app` for an app: the kit ancestry step runs first, before `pub get`, with bash, git and yq only (apps not on kit yet skip the kit steps with a notice). `kind: kit` for the kit workspace: tests the members `serenity_tool each --changed` selects on PRs, every member on `main`. |
 | `build-ios.yml` | iOS build without signing. |
 | `build-android.yml` | Builds release APKs (one per ABI) and uploads them as a run artifact. With `sign: throwaway` the APKs are signed with a key generated in the job and thrown away after it. |
 | `test-release.yml` | Puts the APKs from `build-android.yml` on the caller's `test-build` pre-release, with their SHA-256 in the notes. For testing only; never a store build. |
