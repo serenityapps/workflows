@@ -1,0 +1,123 @@
+name: ci
+
+# Reusable: format, analyze, tests with coverage and the coverage gate.
+# kind: app  -> one Flutter app at the repo root (gate default 95%)
+# kind: kit  -> the kit workspace; tests every member under packages/ (gate default 100%, packages/*/lib only)
+# Flutter comes from `environment.flutter` in the root pubspec.yaml (exact version).
+# Still to come here: kit ancestry step (PLT-15b), `serenity_tool check` base and head (PLT-4a), licence check.
+on:
+  workflow_call:
+    inputs:
+      kind:
+        type: string
+        required: true
+      coverage-min:
+        description: Minimum line coverage in percent; -1 uses 95 for apps and 100 for kit
+        type: number
+        default: -1
+      apt-packages:
+        description: Space-separated extra apt packages; only ffmpeg, libimage-exiftool-perl, poppler-utils
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check inputs
+        env:
+          KIND: ${{ inputs.kind }}
+          APT: ${{ inputs.apt-packages }}
+        run: |
+          set -euo pipefail
+          case "$KIND" in app|kit) ;; *) echo "::error::kind must be app or kit, got '$KIND'"; exit 1 ;; esac
+          for p in $APT; do
+            case "$p" in ffmpeg|libimage-exiftool-perl|poppler-utils) ;; *) echo "::error::apt package '$p' is not allowed"; exit 1 ;; esac
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install apt packages
+        if: inputs.apt-packages != ''
+        env:
+          APT: ${{ inputs.apt-packages }}
+        run: |
+          # shellcheck disable=SC2086 # word splitting is intended; names were checked above
+          sudo apt-get update -q && sudo apt-get install -yq $APT
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version-file: pubspec.yaml
+          cache: true
+      - name: Show versions
+        run: flutter --version
+      - name: Get packages (locked)
+        run: flutter pub get --enforce-lockfile
+      - name: Format
+        run: |
+          set -euo pipefail
+          files="$(git ls-files '*.dart')"
+          if [ -n "$files" ]; then
+            # shellcheck disable=SC2086
+            dart format --output=none --set-exit-if-changed $files
+          fi
+      - name: Analyze
+        run: flutter analyze
+      - name: Test (app)
+        if: inputs.kind == 'app'
+        run: flutter test --coverage
+      - name: Test (kit members)
+        if: inputs.kind == 'kit'
+        run: |
+          set -euo pipefail
+          mkdir -p coverage
+          : > coverage/lcov.info
+          for dir in packages/*/; do
+            name="$(basename "$dir")"
+            if [ ! -d "$dir/test" ]; then
+              echo "::notice::$name has no tests yet"
+              continue
+            fi
+            echo "::group::$name"
+            if grep -qE '^\s+sdk: flutter' "$dir/pubspec.yaml"; then
+              (cd "$dir" && flutter test --coverage)
+            else
+              (cd "$dir" && dart test --coverage=coverage/raw && \
+                dart run coverage:format_coverage --lcov --in=coverage/raw --out=coverage/lcov.info --report-on=lib)
+            fi
+            # Prefix paths with the package folder so the gate can tell members apart.
+            sed "s#^SF:lib/#SF:packages/$name/lib/#; s#^SF:$PWD/packages/$name/lib/#SF:packages/$name/lib/#" \
+              "$dir/coverage/lcov.info" >> coverage/lcov.info
+            echo "::endgroup::"
+          done
+      - name: Coverage gate
+        env:
+          KIND: ${{ inputs.kind }}
+          MIN_INPUT: ${{ inputs.coverage-min }}
+        run: |
+          set -euo pipefail
+          min="$MIN_INPUT"
+          if [ "$min" = "-1" ]; then
+            if [ "$KIND" = kit ]; then min=100; else min=95; fi
+          fi
+          # Excluded: generated code, l10n output, main.dart and thin native ports (ENGINEERING §12, PLATFORM §2).
+          awk -v min="$min" '
+            /^SF:/ {
+              f = substr($0, 4)
+              skip = (f ~ /\/l10n\// || f ~ /\.g\.dart$/ || f ~ /\/generated\// || f ~ /(^|\/)lib\/main\.dart$/ || f ~ /\/src\/native\//)
+              next
+            }
+            /^DA:/ && !skip {
+              split(substr($0, 4), a, ",")
+              total++; per_total[f]++
+              if (a[2] > 0) { hit++; per_hit[f]++ }
+            }
+            END {
+              for (k in per_total) if (per_hit[k] < per_total[k]) printf "  %s: %d of %d lines\n", k, per_hit[k], per_total[k]
+              pct = total ? 100 * hit / total : 100
+              printf "Coverage: %d of %d lines (%.2f%%), minimum %s%%\n", hit, total, pct, min
+              if (pct + 1e-9 < min) { print "::error::Coverage below the minimum"; exit 1 }
+            }' coverage/lcov.info | tee -a "$GITHUB_STEP_SUMMARY"

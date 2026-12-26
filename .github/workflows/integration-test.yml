@@ -1,0 +1,23 @@
+name: integration-test
+
+# Stub (PLATFORM §4, ARC-75): callers can reference it from day one. PLT-16c replaces the body.
+on:
+  workflow_call:
+    inputs:
+      api-level: {type: number, default: 34}
+      locales: {type: string, default: 'en pt es'}
+      pseudo-locales: {type: string, default: 'en-XA ar-XB'}
+      app-path: {type: string, default: '.'}
+      system-events: {type: boolean, default: false}
+      runner: {type: string, default: flutter}
+      ios-simulator: {type: boolean, default: false}
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "not built yet (PLT-16c)"

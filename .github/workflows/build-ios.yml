@@ -1,0 +1,43 @@
+name: build-ios
+
+# Reusable: iOS build without signing. The checks on usage strings, privacy manifest and
+# forbidden native libraries come in PLT-16b.
+on:
+  workflow_call:
+    inputs:
+      build-type:
+        type: string
+        default: release
+      app-path:
+        type: string
+        default: '.'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: ${{ inputs.app-path }}
+    steps:
+      - name: Check inputs
+        working-directory: ${{ github.workspace }}
+        env:
+          TYPE: ${{ inputs.build-type }}
+        run: |
+          case "$TYPE" in release|debug|profile) ;; *) echo "::error::build-type must be release, debug or profile"; exit 1 ;; esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version-file: ${{ inputs.app-path }}/pubspec.yaml
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - name: Build
+        env:
+          TYPE: ${{ inputs.build-type }}
+        run: flutter build ios "--$TYPE" --no-codesign
