@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Runs the forbidden-native step of build-android.yml on a real `flutter create` app (PLT-16a done-when): the real
-# Gradle output passes, then the same app with com.google.firebase:firebase-analytics in its classpath fails.
-# Usage: tests/build-android/gradle.sh <flutter app dir>   (Flutter, Java 17, the Android SDK and mikefarah yq v4)
+# Gradle output passes; with Play Billing Library 9.1.0 (what in_app_purchase_android 0.5.5 brings) it passes with the
+# fixture policy's allowed_via list (a serenity_billing app, kit ADR 0008) and fails without it; then
+# com.google.firebase:firebase-analytics on top fails either way.
+# Usage: tests/build-android/gradle.sh <flutter app dir>   (Flutter, Java 21, the Android SDK and mikefarah yq v4)
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -21,13 +23,41 @@ echo "::group::fresh app (expect pass)"
 (cd "$app/android" && bash -e "$script")
 echo "::endgroup::"
 
+allowed="$RUNNER_TEMP/forbidden-android-allowed.txt"
+cat >> "$app/android/app/build.gradle.kts" <<'KTS'
+
+dependencies {
+    implementation("com.android.billingclient:billing:9.1.0")
+}
+KTS
+yq '.forbidden_native.allowed_via[] | .parent as $p | .android[] | $p + " " + .' \
+  "$root/tests/build-android/fixtures/policy.yaml" > "$allowed"
+echo "::group::with Play Billing, serenity_billing app (expect pass)"
+(cd "$app/android" && bash -e "$script") | tee "$RUNNER_TEMP/billing.txt"
+echo "::endgroup::"
+grep -q "com.google.android.datatransport:transport-runtime" "$RUNNER_TEMP/billing.txt"
+
+: > "$allowed"
+echo "::group::with Play Billing, app without serenity_billing (expect fail)"
+rc=0
+(cd "$app/android" && bash -e "$script") > "$RUNNER_TEMP/billing-plain.txt" 2>&1 || rc=$?
+sed "s/::error::/(expected) error: /" "$RUNNER_TEMP/billing-plain.txt"
+echo "::endgroup::"
+if [ "$rc" -eq 0 ]; then
+  echo "::error::the forbidden-native step passed Play Billing's subtree without an allowed list"
+  exit 1
+fi
+grep -q "forbidden native dependency com.google.android.datatransport:" "$RUNNER_TEMP/billing-plain.txt"
+
+yq '.forbidden_native.allowed_via[] | .parent as $p | .android[] | $p + " " + .' \
+  "$root/tests/build-android/fixtures/policy.yaml" > "$allowed"
 cat >> "$app/android/app/build.gradle.kts" <<'KTS'
 
 dependencies {
     implementation("com.google.firebase:firebase-analytics:22.1.2")
 }
 KTS
-echo "::group::with firebase-analytics (expect fail)"
+echo "::group::with Play Billing and firebase-analytics, serenity_billing app (expect fail)"
 rc=0
 (cd "$app/android" && bash -e "$script") > "$RUNNER_TEMP/firebase.txt" 2>&1 || rc=$?
 sed "s/::error::/(expected) error: /" "$RUNNER_TEMP/firebase.txt"

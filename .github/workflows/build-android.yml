@@ -6,7 +6,11 @@ name: build-android
 #
 # Checks (PLATFORM §3.3, §4, §6; PLT-16a), each failing closed:
 # - forbidden native: `./gradlew :app:dependencies --configuration releaseRuntimeClasspath` against the union of the
-#   head's and the base's kit `policy.yaml forbidden_native.android` (SEC-32, SEC-34)
+#   head's and the base's kit `policy.yaml forbidden_native.android` (SEC-32, SEC-34). The one exception: modules that
+#   `forbidden_native.allowed_via` names pass where com.android.billingclient:billing is above them in the tree, in
+#   apps whose pubspec.lock has serenity_billing, when base and head both list them (maintainer 2026-12-27, "Keep
+#   billing, reword text"; kit ADR 0008). The same module anywhere else, or any other module of a group, still fails.
+# Java 21: AGP 9.3's release lint crashes on Java 17 with in_app_purchase_android (NoSuchMethodError List.removeLast).
 # - permissions: `aapt2 dump permissions` of every APK equals the <uses-permission> set in the app's
 #   AndroidManifest.xml, which `serenity_tool sync` writes from serenity.yaml (the effective set, ARC-12)
 # - exported components: only MainActivity, Quick Settings tiles and AppWidgetProviders are exported (SEC-08)
@@ -58,6 +62,10 @@ jobs:
       # Kit repo: policy.yaml at the root, base from origin/<base>. App: policy.yaml at the kit SHA the head pubspec
       # pins, and on PRs also at the SHA the base branch's pubspec pins (anonymous blobless kit clone). Fails closed
       # when no list can be read.
+      # forbidden_native.allowed_via (maintainer, 2026-12-27, "Keep billing, reword text"; kit ADR 0008): the one
+      # exception kind is named modules of forbidden groups that may sit under com.android.billingclient:billing, in
+      # apps whose pubspec.lock has serenity_billing. It is the opposite of the lists: base ∩ head, so a PR can't add
+      # an exception that judges itself. Any other parent or opt-in package fails closed.
       - name: Forbidden native list (base ∪ head)
         id: forbidden
         env:
@@ -67,19 +75,29 @@ jobs:
           set -euo pipefail
           shopt -s inherit_errexit
           out="$RUNNER_TEMP/forbidden-android.txt"
+          allowed_out="$RUNNER_TEMP/forbidden-android-allowed.txt"
+          head_policy="$RUNNER_TEMP/policy-head.yaml"
+          base_policy="$RUNNER_TEMP/policy-base.yaml"
+          rm -f "$base_policy"
+          billing_parent='com.android.billingclient:billing'
+          billing_package='serenity_billing'
           kit_url='https://github.com/serenityapps/kit'
-          list() { yq '.forbidden_native.android // [] | .[]'; }
+          list() { yq '.forbidden_native.android // [] | .[]' "$1"; }
+          # "<parent> <requires> <group:artifact>" per allowed module of every allowed_via entry.
+          allowed() {
+            yq '.forbidden_native.allowed_via // [] | .[] | (.parent // "") as $p | (.requires // "") as $r
+              | (.android // [])[] | $p + " " + $r + " " + .' "$1"
+          }
           kit_sha() {
             yq '[((.dependencies // {}) * (.dev_dependencies // {})) | to_entries | .[]
               | select(.key | test("^serenity_")) | select(.value | tag == "!!map") | select(.value.git | tag == "!!map")
               | select(.value.git.url | test("^https://github.com/serenityapps/kit(\\.git)?$")) | .value.git.ref] | .[0] // ""'
           }
-          base=''
           if [ -f "$GITHUB_WORKSPACE/policy.yaml" ] && [ -f "$GITHUB_WORKSPACE/platform.yaml" ]; then
             echo "kit repo: policy.yaml at the root"
-            head="$(list < "$GITHUB_WORKSPACE/policy.yaml")"
+            cp "$GITHUB_WORKSPACE/policy.yaml" "$head_policy"
             if [ "$EVENT" = pull_request ]; then
-              base="$(git -C "$GITHUB_WORKSPACE" show "origin/$BASE_REF:policy.yaml" | list)"
+              git -C "$GITHUB_WORKSPACE" show "origin/$BASE_REF:policy.yaml" > "$base_policy"
             fi
           else
             head_sha="$(kit_sha < pubspec.yaml)"
@@ -90,28 +108,64 @@ jobs:
             repo="$RUNNER_TEMP/kit-policy"
             git clone --quiet --filter=blob:none --no-checkout "${KIT_URL:-$kit_url}" "$repo"
             echo "app: policy.yaml at kit $head_sha"
-            head="$(git -C "$repo" show "$head_sha:policy.yaml" | list)"
+            git -C "$repo" show "$head_sha:policy.yaml" > "$head_policy"
             if [ "$EVENT" = pull_request ]; then
               base_sha="$(git show "origin/$BASE_REF:./pubspec.yaml" | kit_sha)"
               if [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
                 echo "base: policy.yaml at kit $base_sha"
-                base="$(git -C "$repo" show "$base_sha:policy.yaml" | list)"
+                git -C "$repo" show "$base_sha:policy.yaml" > "$base_policy"
               else
                 echo "::notice::the base branch pins no kit SHA; the head's forbidden_native list alone judges this build"
               fi
             fi
           fi
-          printf '%s\n%s\n' "$head" "$base" | sed '/^$/d' | sort -u > "$out"
+          { list "$head_policy"; if [ -f "$base_policy" ]; then list "$base_policy"; fi; } | sed '/^$/d' | sort -u > "$out"
           if [ ! -s "$out" ]; then
             echo "::error::forbidden_native.android is empty in both the head and the base policy.yaml"
             exit 1
           fi
           echo "forbidden groups ($(wc -l < "$out")):"
           cat "$out"
+
+          head_allowed="$(allowed "$head_policy" | sort -u)"
+          base_allowed=''
+          if [ -f "$base_policy" ]; then base_allowed="$(allowed "$base_policy" | sort -u)"; fi
+          while read -r parent requires module; do
+            [ -n "$parent$requires$module" ] || continue
+            if [ "$parent" != "$billing_parent" ] || [ "$requires" != "$billing_package" ]; then
+              echo "::error::forbidden_native.allowed_via: only parent $billing_parent with requires $billing_package is supported, got '$parent' / '$requires' (a new exception kind needs a workflows change)"
+              exit 1
+            fi
+            if ! [[ "$module" =~ ^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+$ ]]; then
+              echo "::error::forbidden_native.allowed_via: '$module' is not one group:artifact; exceptions name modules, never whole groups"
+              exit 1
+            fi
+          done <<< "$(printf '%s\n%s\n' "$head_allowed" "$base_allowed")"
+          if [ -f "$base_policy" ]; then
+            allowed_lines="$(comm -12 <(printf '%s\n' "$head_allowed") <(printf '%s\n' "$base_allowed") | sed '/^$/d')"
+            dropped="$(comm -23 <(printf '%s\n' "$head_allowed") <(printf '%s\n' "$base_allowed") | sed '/^$/d')"
+            if [ -n "$dropped" ]; then
+              echo "::notice::allowed_via entries only the head adds don't apply to this PR (base ∩ head): $(printf '%s' "$dropped" | awk '{print $3}' | paste -sd, -)"
+            fi
+          else
+            allowed_lines="$head_allowed"
+          fi
+          billing=false
+          if [ -f pubspec.lock ] && [ "$(yq "(.packages // {}) | has(\"$billing_package\")" pubspec.lock)" = true ]; then billing=true; fi
+          if [ "$billing" = true ] && [ -n "$allowed_lines" ]; then
+            printf '%s\n' "$allowed_lines" | awk '{print $1 " " $3}' > "$allowed_out"
+            echo "allowed only under $billing_parent ($billing_package app, $(wc -l < "$allowed_out") modules):"
+            awk '{print $2}' "$allowed_out"
+          else
+            : > "$allowed_out"
+            if [ -n "$allowed_lines" ]; then
+              echo "no $billing_package in pubspec.lock: forbidden_native.allowed_via doesn't apply to this app"
+            fi
+          fi
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
       - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         if: inputs.flutter-version == ''
         with:
@@ -327,28 +381,60 @@ jobs:
             echo "::error::gradlew printed no releaseRuntimeClasspath tree; the forbidden-native check fails closed"
             exit 1
           fi
-          # group:artifact of every external module in the tree (project deps have no group, so they drop out).
-          coords="$(sed -nE 's/^[| +\\-]*[+\\]--- //p' "$deps" | { grep -oE '^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+' || true; } | sort -u)"
-          echo "$(printf '%s\n' "$coords" | sed '/^$/d' | wc -l) external modules in releaseRuntimeClasspath"
+          echo "$(sed -nE 's/^[| +\\-]*[+\\]--- //p' "$deps" | { grep -oE '^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+' || true; } | sort -u | wc -l) external modules in releaseRuntimeClasspath"
+          # Walks the tree (5 columns per level) with the chain of ancestors, so an allowed_via module passes only
+          # where com.android.billingclient:billing is above it. Every occurrence counts, `(*)` repeats included.
+          # Prints "hit|ok <TAB> group:artifact <TAB> forbidden entry <TAB> line" per forbidden occurrence.
+          allowed="$RUNNER_TEMP/forbidden-android-allowed.txt"
+          [ -f "$allowed" ] || allowed=/dev/null
+          verdicts="$(awk -v forbidden="$forbidden" -v allowed="$allowed" '
+            BEGIN {
+              OFS = "\t"
+              while ((getline f < forbidden) > 0) if (f != "") F[++nf] = f
+              while ((getline a < allowed) > 0) { if (split(a, x, " ") == 2) P[x[2]] = x[1] }
+            }
+            {
+              if (!match($0, /[+\\]--- /)) next
+              if (substr($0, 1, RSTART - 1) !~ /^[| ]*$/ || (RSTART - 1) % 5 != 0) next
+              depth = (RSTART - 1) / 5
+              rest = substr($0, RSTART + 5)
+              c = match(rest, /^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+/) ? substr(rest, 1, RLENGTH) : ""
+              stack[depth] = c
+              if (c == "") next
+              split(c, ga, ":")
+              for (i = 1; i <= nf; i++) {
+                f = F[i]
+                hit = index(f, ":") > 0 ? index(c, f) == 1 : (ga[1] == f || index(ga[1], f ".") == 1)
+                if (!hit) continue
+                under = 0
+                if (c in P) for (d = 0; d < depth; d++) if (stack[d] == P[c]) under = 1
+                print (under ? "ok" : "hit"), c, f, NR
+                break
+              }
+            }' "$deps")"
           hits=0
-          while IFS= read -r f; do
-            matched="$(printf '%s\n' "$coords" | awk -F: -v f="$f" '
-              NF < 2 { next }
-              index(f, ":") > 0 { if (index($1 ":" $2, f) == 1) print; next }
-              $1 == f || index($1, f ".") == 1 { print }')"
-            if [ -n "$matched" ]; then
-              hits=$((hits + 1))
-              while IFS= read -r m; do
-                echo "::error::forbidden native dependency $m (forbidden_native.android: $f)"
-                grep -nF -- "$m:" "$deps" | head -n 3 || true
-              done <<< "$matched"
-            fi
-          done < "$forbidden"
+          if grep -q '^hit' <<< "$verdicts"; then
+            while IFS= read -r m; do
+              f="$(awk -F'\t' -v m="$m" '$1 == "hit" && $2 == m { print $3; exit }' <<< "$verdicts")"
+              lines="$(awk -F'\t' -v m="$m" '$1 == "hit" && $2 == m { print $4 }' <<< "$verdicts")"
+              why=''
+              if grep -q " $m\$" "$allowed"; then
+                why="; forbidden_native.allowed_via lets it in only under $(grep " $m\$" "$allowed" | awk '{print $1; exit}'), and it also sits outside that subtree"
+              fi
+              echo "::error::forbidden native dependency $m (forbidden_native.android: $f$why)"
+              for n in $(head -n 3 <<< "$lines"); do echo "$n:$(sed -n "${n}p" "$deps")"; done
+            done <<< "$(awk -F'\t' '$1 == "hit" { print $2 }' <<< "$verdicts" | sort -u)"
+            hits="$(awk -F'\t' '$1 == "hit" { print $3 }' <<< "$verdicts" | sort -u | wc -l)"
+          fi
+          if grep -q '^ok' <<< "$verdicts"; then
+            echo "allowed only under their forbidden_native.allowed_via parent (kit ADR 0008):"
+            awk -F'\t' '$1 == "ok" { print "  " $2 }' <<< "$verdicts" | sort -u
+          fi
           if [ "$hits" -gt 0 ]; then
             echo "::error::$hits forbidden group(s) in releaseRuntimeClasspath (PLATFORM §3.3)"
             exit 1
           fi
-          echo "no forbidden native dependency in releaseRuntimeClasspath"
+          echo "no forbidden native dependency in releaseRuntimeClasspath outside an allowed_via subtree"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-apks
