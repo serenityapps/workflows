@@ -172,7 +172,20 @@ jobs:
           for cmd in check policy; do
             echo "::group::$cmd (base kit $base_sha)"
             if [ -n "$base_tool" ]; then
-              dart run "$base_tool" "$cmd" --project . --kit "$base" --versions-from "$head"
+              # Managed files are what the head kit's sync writes, and the head run above already checked them.
+              # An older base tool can't know a block that a newer sync adds (e.g. CFBundleLocalizations), so in the
+              # base run only `managed-file` findings are reported, not failed; every other finding still fails.
+              status=0
+              dart run "$base_tool" "$cmd" --project . --kit "$base" --versions-from "$head" > "$RUNNER_TEMP/base-$cmd.txt" 2>&1 || status=$?
+              cat "$RUNNER_TEMP/base-$cmd.txt"
+              if [ "$status" -ne 0 ]; then
+                others="$(grep -E '^\s*FAIL ' "$RUNNER_TEMP/base-$cmd.txt" | grep -vE '^\s*FAIL managed-file:' || true)"
+                if [ "$cmd" = check ] && [ -z "$others" ] && grep -qE '^\s*FAIL managed-file:' "$RUNNER_TEMP/base-$cmd.txt"; then
+                  echo "::notice::base kit $base_sha reports only managed-file differences; the head kit owns managed files and its run passed"
+                else
+                  exit "$status"
+                fi
+              fi
             else
               echo "::notice::the base kit's tool predates --versions-from; the head tool runs the base rules (--base-kit)"
               dart run "$head_tool" "$cmd" --project . --kit "$head" --base-kit "$base"
