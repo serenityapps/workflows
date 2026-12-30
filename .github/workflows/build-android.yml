@@ -110,7 +110,13 @@ jobs:
             echo "app: policy.yaml at kit $head_sha"
             git -C "$repo" show "$head_sha:policy.yaml" > "$head_policy"
             if [ "$EVENT" = pull_request ]; then
-              base_sha="$(git show "origin/$BASE_REF:./pubspec.yaml" | kit_sha)"
+              if git -C "$GITHUB_WORKSPACE" cat-file -e "origin/$BASE_REF:pubspec.yaml" 2>/dev/null; then
+                base_sha="$(git show "origin/$BASE_REF:./pubspec.yaml" | kit_sha)"
+              else
+                # An app's first PR: the base branch holds no app yet. Kit main, which this PR can't change, is the base.
+                base_sha="$(git -C "$repo" rev-parse refs/remotes/origin/main)"
+                echo "::notice::the base branch has no pubspec.yaml (first app PR); kit main $base_sha is the base policy"
+              fi
               if [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
                 echo "base: policy.yaml at kit $base_sha"
                 git -C "$repo" show "$base_sha:policy.yaml" > "$base_policy"
