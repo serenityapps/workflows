@@ -150,10 +150,17 @@ jobs:
             echo "::endgroup::"
           done
           if [ "$EVENT" != pull_request ]; then exit 0; fi
+          if ! git cat-file -e "origin/$BASE_REF:pubspec.yaml" 2>/dev/null; then
+            # An app's first PR: the base branch holds no app yet (README only). Kit main, which this PR can't
+            # change, judges it as the base, so the first PR still gets two judges.
+            base_sha="$(git -C "$repo" rev-parse origin/main)"
+            echo "::notice::the base branch has no pubspec.yaml (first app PR); kit main $base_sha runs the base rules"
+          else
           base_sha="$(git show "origin/$BASE_REF:pubspec.yaml" | yq '[((.dependencies // {}) * (.dev_dependencies // {}))
             | to_entries | .[] | select(.key | test("^serenity_")) | select(.value | tag == "!!map")
             | select(.value.git | tag == "!!map") | select(.value.git.url | test("^https://github.com/serenityapps/kit(\\.git)?$"))
             | .value.git.ref] | .[0] // ""')"
+          fi
           if ! [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::notice::the base branch pins no kit SHA ('$base_sha'); only the head kit judged this PR"
             exit 0
