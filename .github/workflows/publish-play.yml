@@ -1,68 +1,90 @@
 name: publish-play
 
-# Reusable (PLT-16e, PLATFORM §3.6, §4): builds the app bundle, signs it with the upload key and uploads it to a
-# Google Play testing track. Production is never a choice: it stays a click in Play Console (Q14).
+# Reusable (PLT-16e, PLATFORM §3.6, §4; maintainer 2026-12-31): the whole Google Play release, end to end in Actions.
 #
-# Secrets come only from the caller repo's `release` environment, which this job declares; callers pass none
-# (no `secrets: inherit`). The environment allows `main` only and waits for the maintainer's approval:
-#   UPLOAD_KEYSTORE            base64 of the upload keystore (.jks), one line
-#   UPLOAD_KEYSTORE_PASSWORD   its store password
-#   UPLOAD_KEY_ALIAS           the key's alias (upload)
-#   UPLOAD_KEY_PASSWORD        the key's password (the store password again for a PKCS12 keystore)
-#   PLAY_SERVICE_ACCOUNT_JSON  the service account's JSON key, as downloaded
-# Without them the job says so and passes (skipped green).
+# 1. internal (environment `release-test`, main only, no approval): when the push changed pubspec.yaml `version:`
+#    (or the caller forces it), builds the app bundle, signs it with the upload key and uploads it to the internal
+#    testing track. The maintainer tests it on his phone.
+# 2. production (environment `release`, main only, the maintainer must approve): promotes that same version code to
+#    the production track. The run waits on the approval; GitHub keeps it waiting for up to 30 days.
 #
-# Upload: Google Play Developer API v3 through curl, openssl and jq (no extra tools): edit, upload the bundle, set the
-# track, commit. An app still in draft in Play Console only takes draft releases, so the job retries once as a draft
-# and says to roll it out by hand. Google takes no API upload for an app that has never had a bundle: then the signed
-# bundle is kept as the `play-first-upload` artifact for a one-time upload in Play Console.
-# tests/publish-play/ runs the signing and token steps against a fixture app and a local key (self.yml).
+# Secrets live only in the caller repo's environments (scripts/create-repos.sh in the roadmap repo sets them); callers
+# pass none (no `secrets: inherit`):
+#   release-test: UPLOAD_KEYSTORE (base64 of the .jks, one line), UPLOAD_KEYSTORE_PASSWORD, UPLOAD_KEY_ALIAS,
+#                 UPLOAD_KEY_PASSWORD, PLAY_SERVICE_ACCOUNT_JSON
+#   release:      PLAY_SERVICE_ACCOUNT_JSON (promotion uploads nothing, so the upload key never reaches this job)
+# Without them the internal job says so and passes (skipped green), and production doesn't run.
+#
+# Upload: Google Play Developer API v3 through curl, openssl and jq (no extra tools). An app still in draft in Play
+# Console only takes draft releases, so each job retries once as a draft and says to finish in Play Console. Google
+# takes no API upload for an app that has never had a bundle: then the signed bundle is kept as the
+# `play-first-upload` artifact for a one-time upload in Play Console.
+# tests/publish-play/ runs the signing, upload and promotion steps against a mock token endpoint and API (self.yml).
 on:
   workflow_call:
     inputs:
-      track:
-        description: internal, alpha or beta (never production)
-        type: string
-        default: internal
+      force:
+        description: Upload even when the push didn't change pubspec.yaml version (a manual run)
+        type: boolean
+        default: false
       flutter-version:
         description: Flutter version; empty takes environment.flutter from the app's pubspec.yaml
         type: string
         default: ''
+    outputs:
+      version-code:
+        description: The version code uploaded to the internal track, empty when nothing was uploaded
+        value: ${{ jobs.internal.outputs.version-code }}
 
 permissions:
   contents: read
 
 jobs:
-  publish:
+  internal:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    environment: release
+    environment: release-test
+    outputs:
+      version-code: ${{ steps.upload.outputs.version-code }}
     env:
-      TRACK: ${{ inputs.track }}
+      TRACK: internal
     steps:
-      - name: Check inputs and secrets
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # pubspec.yaml before the push
+      - name: Check the branch, the version and the secrets
         id: gate
         env:
           REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          FORCE: ${{ inputs.force }}
           HAS_KEYSTORE: ${{ secrets.UPLOAD_KEYSTORE != '' && secrets.UPLOAD_KEYSTORE_PASSWORD != '' && secrets.UPLOAD_KEY_ALIAS != '' && secrets.UPLOAD_KEY_PASSWORD != '' }}
           HAS_PLAY: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON != '' }}
         run: |
           set -euo pipefail
-          case "$TRACK" in internal|alpha|beta) ;; *) echo "::error::track must be internal, alpha or beta, got '$TRACK'"; exit 1 ;; esac
+          shopt -s inherit_errexit
           if [ "$REF" != refs/heads/main ]; then
             echo "::error::publishing runs from main only, got $REF"
             exit 1
           fi
-          if [ "$HAS_KEYSTORE" != true ] || [ "$HAS_PLAY" != true ]; then
-            echo "::notice::the release environment has no upload key or Play service account yet, so nothing was published (MAINTAINER.md §5)"
+          version() { grep -m1 '^version:' | awk '{print $2}'; }
+          now="$(version < pubspec.yaml)"
+          before=''
+          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]] \
+            && git cat-file -e "$BEFORE:pubspec.yaml" 2>/dev/null; then
+            before="$(git show "$BEFORE:pubspec.yaml" | version)"
+          fi
+          echo "version: '$before' -> '$now'"
+          if [ "$FORCE" != true ] && [ "$now" = "$before" ]; then
+            echo "::notice::pubspec.yaml version didn't change ($now), so nothing goes to Google Play"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_KEYSTORE" != true ] || [ "$HAS_PLAY" != true ]; then
+            echo "::notice::the release-test environment has no upload key or Play service account yet, so nothing was published (roadmap scripts/create-repos.sh sets them)"
             echo "ready=false" >> "$GITHUB_OUTPUT"
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.gate.outputs.ready == 'true'
-        with:
-          persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: steps.gate.outputs.ready == 'true'
         with:
@@ -115,7 +137,7 @@ jobs:
           fi
           grep -m1 'SHA256:' <<< "$certs" | sed 's/^[[:space:]]*/upload key /' >> "$GITHUB_STEP_SUMMARY"
           echo "aab=$AAB" >> "$GITHUB_OUTPUT"
-      - name: Upload to Google Play
+      - name: Upload to the internal track
         id: upload
         if: steps.gate.outputs.ready == 'true'
         env:
@@ -179,6 +201,7 @@ jobs:
               --data "$(jq -cn --arg t "$TRACK" --arg vc "$vc" --arg s "$status" \
                 '{track: $t, releases: [{versionCodes: [$vc], status: $s}]}')" > /dev/null || return 1
             call POST "$api/$pkg/edits/$edit:commit" > /dev/null || return 1
+            echo "version-code=$vc" >> "$GITHUB_OUTPUT"
             echo "version code $vc is on the $TRACK track ($status)" | tee -a "$GITHUB_STEP_SUMMARY"
           }
 
@@ -192,7 +215,7 @@ jobs:
             publish draft
           elif grep -qiE 'package not found|no application was found' <<< "$err"; then
             echo "first_upload=true" >> "$GITHUB_OUTPUT"
-            echo "::error::Google Play takes no API upload until the app has had one bundle. Upload this run's play-first-upload artifact by hand once (Play Console → the app → Testing → $TRACK → Create new release), then run this again for later versions"
+            echo "::error::Google Play takes no API upload until the app has had one bundle. Upload this run's play-first-upload artifact by hand once (Play Console → the app → Testing → $TRACK → Create new release); later versions go through this workflow"
             exit 1
           else
             echo "::error::upload failed: $err"
@@ -206,3 +229,98 @@ jobs:
           path: ${{ steps.sign.outputs.aab }}
           retention-days: 3
           if-no-files-found: error
+
+  production:
+    needs: internal
+    if: needs.internal.outputs.version-code != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release # waits for the maintainer's approval, given after he tests the internal build
+    env:
+      TRACK: production
+      VERSION_CODE: ${{ needs.internal.outputs.version-code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Promote to production
+        id: promote
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          if [ -z "$PLAY_SERVICE_ACCOUNT_JSON" ]; then
+            echo "::error::the release environment has no PLAY_SERVICE_ACCOUNT_JSON (roadmap scripts/create-repos.sh sets it)"
+            exit 1
+          fi
+          if ! [[ "$VERSION_CODE" =~ ^[0-9]+$ ]]; then
+            echo "::error::the version code from the internal job is not a number: '$VERSION_CODE'"
+            exit 1
+          fi
+          api="${PLAY_API:-https://androidpublisher.googleapis.com}/androidpublisher/v3/applications"
+          token_url="${PLAY_TOKEN_URL:-https://oauth2.googleapis.com/token}"
+
+          pkg="$(grep -hoE 'applicationId *=? *"[^"]+"' android/app/build.gradle.kts android/app/build.gradle 2>/dev/null \
+            | head -1 | sed -E 's/.*"([^"]+)"/\1/' || true)"
+          if ! [[ "$pkg" =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]]; then
+            echo "::error::could not read applicationId from android/app/build.gradle(.kts), got '$pkg'"
+            exit 1
+          fi
+          echo "package: $pkg, version code $VERSION_CODE -> $TRACK"
+
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          key="$RUNNER_TEMP/play-sa.pem"
+          trap 'rm -f "$key"' EXIT
+          jq -er .private_key <<< "$PLAY_SERVICE_ACCOUNT_JSON" > "$key"
+          email="$(jq -er .client_email <<< "$PLAY_SERVICE_ACCOUNT_JSON")"
+          now="$(date +%s)"
+          header="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
+          claims="$(jq -cn --arg iss "$email" --argjson iat "$now" \
+            '{iss: $iss, scope: "https://www.googleapis.com/auth/androidpublisher",
+              aud: "https://oauth2.googleapis.com/token", iat: $iat, exp: ($iat + 600)}' | b64url)"
+          sig="$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha256 -sign "$key" | b64url)"
+          rm -f "$key"
+          token="$(curl -sS --fail-with-body "$token_url" \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer' \
+            --data-urlencode "assertion=$header.$claims.$sig" | jq -er .access_token)"
+          echo "::add-mask::$token"
+          auth=(-H "Authorization: Bearer $token")
+
+          call() {
+            local method="$1" url="$2" out code
+            shift 2
+            out="$RUNNER_TEMP/play-response.json"
+            code="$(curl -sS -o "$out" -w '%{http_code}' -X "$method" "${auth[@]}" "$@" "$url")"
+            if [ "$code" -ge 300 ]; then
+              jq -r '.error.message // .' "$out" > "$RUNNER_TEMP/play-error.txt" 2>/dev/null \
+                || cp "$out" "$RUNNER_TEMP/play-error.txt"
+              echo "Google Play answered HTTP $code: $(cat "$RUNNER_TEMP/play-error.txt")" >&2
+              return 1
+            fi
+            cat "$out"
+          }
+
+          # promote <status>: one edit that puts the already uploaded version code on production, committed.
+          promote() {
+            local status="$1" edit
+            edit="$(call POST "$api/$pkg/edits" | jq -er .id)" || return 1
+            call PUT "$api/$pkg/edits/$edit/tracks/$TRACK" -H 'Content-Type: application/json' \
+              --data "$(jq -cn --arg t "$TRACK" --arg vc "$VERSION_CODE" --arg s "$status" \
+                '{track: $t, releases: [{versionCodes: [$vc], status: $s}]}')" > /dev/null || return 1
+            call POST "$api/$pkg/edits/$edit:commit" > /dev/null || return 1
+            echo "version code $VERSION_CODE is on the $TRACK track ($status)" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+
+          rm -f "$RUNNER_TEMP/play-error.txt"
+          if promote completed; then
+            exit 0
+          fi
+          err="$(cat "$RUNNER_TEMP/play-error.txt" 2>/dev/null || true)"
+          if grep -qi 'draft app' <<< "$err"; then
+            echo "::notice::the app is still a draft in Play Console, so the production release goes up as a draft; send it for review there (Production → Releases)"
+            promote draft
+          else
+            echo "::error::promotion failed: $err"
+            exit 1
+          fi
