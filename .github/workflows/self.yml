@@ -1,7 +1,7 @@
 name: self
 
-# CI of this repo: lints its own workflows (stub until PLT-16e) and runs the build-android check steps against
-# fixtures (PLT-16a).
+# CI of this repo: lints its own workflows (stub until PLT-16e), runs the build-android check steps against
+# fixtures (PLT-16a) and the publish-play signing and upload steps against a mock Play API (PLT-16e).
 on:
   pull_request:
   push:
@@ -50,3 +50,16 @@ jobs:
       - name: Fixture app
         run: flutter create --org org.example --project-name fixture --platforms android "$RUNNER_TEMP/fixture"
       - run: tests/build-android/gradle.sh "$RUNNER_TEMP/fixture"
+
+  # The signing and upload steps of publish-play.yml, offline: a test upload key and a mock token endpoint and Play
+  # Developer API (released app, draft app, app with no bundle yet).
+  publish-play:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: tests/publish-play/run.sh

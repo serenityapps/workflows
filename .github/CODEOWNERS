@@ -1,0 +1,11 @@
+# Repository gates (PLATFORM §7.11, SEC-35). Enforced only after the maintainer runs
+# `./scripts/create-repos.sh --gates` at store setup, before the first `release` secret is added.
+# The files that decide what may ship and the workflows that check it:
+/.github/workflows/publish-play.yml      @magusd
+/.github/workflows/publish-appstore.yml  @magusd
+/.github/workflows/release.yml           @magusd
+/.github/workflows/ci.yml                @magusd
+/.github/workflows/build-android.yml     @magusd
+/.github/workflows/build-ios.yml         @magusd
+/.github/workflows/lint-workflows.yml    @magusd
+/.github/CODEOWNERS                      @magusd

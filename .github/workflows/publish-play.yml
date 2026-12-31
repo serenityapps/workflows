@@ -1,10 +1,33 @@
 name: publish-play
 
-# Stub (PLATFORM §4, ARC-75): callers can reference it from day one. PLT-16e replaces the body.
+# Reusable (PLT-16e, PLATFORM §3.6, §4): builds the app bundle, signs it with the upload key and uploads it to a
+# Google Play testing track. Production is never a choice: it stays a click in Play Console (Q14).
+#
+# Secrets come only from the caller repo's `release` environment, which this job declares; callers pass none
+# (no `secrets: inherit`). The environment allows `main` only and waits for the maintainer's approval:
+#   UPLOAD_KEYSTORE            base64 of the upload keystore (.jks), one line
+#   UPLOAD_KEYSTORE_PASSWORD   its store password
+#   UPLOAD_KEY_ALIAS           the key's alias (upload)
+#   UPLOAD_KEY_PASSWORD        the key's password (the store password again for a PKCS12 keystore)
+#   PLAY_SERVICE_ACCOUNT_JSON  the service account's JSON key, as downloaded
+# Without them the job says so and passes (skipped green).
+#
+# Upload: Google Play Developer API v3 through curl, openssl and jq (no extra tools): edit, upload the bundle, set the
+# track, commit. An app still in draft in Play Console only takes draft releases, so the job retries once as a draft
+# and says to roll it out by hand. Google takes no API upload for an app that has never had a bundle: then the signed
+# bundle is kept as the `play-first-upload` artifact for a one-time upload in Play Console.
+# tests/publish-play/ runs the signing and token steps against a fixture app and a local key (self.yml).
 on:
   workflow_call:
     inputs:
-      track: {type: string, default: internal}
+      track:
+        description: internal, alpha or beta (never production)
+        type: string
+        default: internal
+      flutter-version:
+        description: Flutter version; empty takes environment.flutter from the app's pubspec.yaml
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -12,6 +35,174 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 40
+    environment: release
+    env:
+      TRACK: ${{ inputs.track }}
     steps:
-      - run: echo "not built yet (PLT-16e)"
+      - name: Check inputs and secrets
+        id: gate
+        env:
+          REF: ${{ github.ref }}
+          HAS_KEYSTORE: ${{ secrets.UPLOAD_KEYSTORE != '' && secrets.UPLOAD_KEYSTORE_PASSWORD != '' && secrets.UPLOAD_KEY_ALIAS != '' && secrets.UPLOAD_KEY_PASSWORD != '' }}
+          HAS_PLAY: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON != '' }}
+        run: |
+          set -euo pipefail
+          case "$TRACK" in internal|alpha|beta) ;; *) echo "::error::track must be internal, alpha or beta, got '$TRACK'"; exit 1 ;; esac
+          if [ "$REF" != refs/heads/main ]; then
+            echo "::error::publishing runs from main only, got $REF"
+            exit 1
+          fi
+          if [ "$HAS_KEYSTORE" != true ] || [ "$HAS_PLAY" != true ]; then
+            echo "::notice::the release environment has no upload key or Play service account yet, so nothing was published (MAINTAINER.md §5)"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.gate.outputs.ready == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.gate.outputs.ready == 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        if: steps.gate.outputs.ready == 'true' && inputs.flutter-version == ''
+        with:
+          flutter-version-file: pubspec.yaml
+          cache: false # no cache a pull request wrote may reach a signing job
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        if: steps.gate.outputs.ready == 'true' && inputs.flutter-version != ''
+        with:
+          flutter-version: ${{ inputs.flutter-version }}
+          channel: stable
+          cache: false
+      - name: Build the app bundle
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter build appbundle --release --split-debug-info=build/symbols
+      - name: Sign with the upload key
+        id: sign
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          UPLOAD_KEYSTORE: ${{ secrets.UPLOAD_KEYSTORE }}
+          UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.UPLOAD_KEYSTORE_PASSWORD }}
+          UPLOAD_KEY_ALIAS: ${{ secrets.UPLOAD_KEY_ALIAS }}
+          UPLOAD_KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
+          AAB: build/app/outputs/bundle/release/app-release.aab
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          ks="$RUNNER_TEMP/upload.jks"
+          trap 'rm -f "$ks"' EXIT
+          base64 -d <<< "$UPLOAD_KEYSTORE" > "$ks"
+          # Flutter's template signs release builds with the debug key: drop that signature before signing.
+          zip -q -d "$AAB" 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.EC' 'META-INF/*.DSA' 'META-INF/MANIFEST.MF' || true
+          jarsigner -keystore "$ks" -storepass:env UPLOAD_KEYSTORE_PASSWORD -keypass:env UPLOAD_KEY_PASSWORD \
+            -sigalg SHA256withRSA -digestalg SHA-256 "$AAB" "$UPLOAD_KEY_ALIAS" > /dev/null
+          certs="$(keytool -printcert -jarfile "$AAB")"
+          if grep -q 'CN=Android Debug' <<< "$certs"; then
+            echo "::error::the bundle is still signed with the debug key"
+            exit 1
+          fi
+          if [ "$(grep -c '^Signer #' <<< "$certs")" -ne 1 ]; then
+            echo "::error::the bundle must have exactly one signer"
+            exit 1
+          fi
+          grep -m1 'SHA256:' <<< "$certs" | sed 's/^[[:space:]]*/upload key /' >> "$GITHUB_STEP_SUMMARY"
+          echo "aab=$AAB" >> "$GITHUB_OUTPUT"
+      - name: Upload to Google Play
+        id: upload
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          AAB: ${{ steps.sign.outputs.aab }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          api="${PLAY_API:-https://androidpublisher.googleapis.com}/androidpublisher/v3/applications"
+          upload_api="${PLAY_API:-https://androidpublisher.googleapis.com}/upload/androidpublisher/v3/applications"
+          token_url="${PLAY_TOKEN_URL:-https://oauth2.googleapis.com/token}"
+
+          pkg="$(grep -hoE 'applicationId *=? *"[^"]+"' android/app/build.gradle.kts android/app/build.gradle 2>/dev/null \
+            | head -1 | sed -E 's/.*"([^"]+)"/\1/' || true)"
+          if ! [[ "$pkg" =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]]; then
+            echo "::error::could not read applicationId from android/app/build.gradle(.kts), got '$pkg'"
+            exit 1
+          fi
+          echo "package: $pkg, track: $TRACK"
+
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          key="$RUNNER_TEMP/play-sa.pem"
+          trap 'rm -f "$key"' EXIT
+          jq -er .private_key <<< "$PLAY_SERVICE_ACCOUNT_JSON" > "$key"
+          email="$(jq -er .client_email <<< "$PLAY_SERVICE_ACCOUNT_JSON")"
+          now="$(date +%s)"
+          header="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
+          claims="$(jq -cn --arg iss "$email" --argjson iat "$now" \
+            '{iss: $iss, scope: "https://www.googleapis.com/auth/androidpublisher",
+              aud: "https://oauth2.googleapis.com/token", iat: $iat, exp: ($iat + 600)}' | b64url)"
+          sig="$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha256 -sign "$key" | b64url)"
+          rm -f "$key"
+          token="$(curl -sS --fail-with-body "$token_url" \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer' \
+            --data-urlencode "assertion=$header.$claims.$sig" | jq -er .access_token)"
+          echo "::add-mask::$token"
+          auth=(-H "Authorization: Bearer $token")
+
+          # call <method> <url> [curl args...]: prints the body; on an HTTP error saves Google's message and fails.
+          call() {
+            local method="$1" url="$2" out code
+            shift 2
+            out="$RUNNER_TEMP/play-response.json"
+            code="$(curl -sS -o "$out" -w '%{http_code}' -X "$method" "${auth[@]}" "$@" "$url")"
+            if [ "$code" -ge 300 ]; then
+              jq -r '.error.message // .' "$out" > "$RUNNER_TEMP/play-error.txt" 2>/dev/null \
+                || cp "$out" "$RUNNER_TEMP/play-error.txt"
+              echo "Google Play answered HTTP $code: $(cat "$RUNNER_TEMP/play-error.txt")" >&2
+              return 1
+            fi
+            cat "$out"
+          }
+
+          # publish <status>: one edit with the bundle on the track at that status, committed.
+          publish() {
+            local status="$1" edit vc
+            edit="$(call POST "$api/$pkg/edits" | jq -er .id)" || return 1
+            vc="$(call POST "$upload_api/$pkg/edits/$edit/bundles?uploadType=media" \
+              -H 'Content-Type: application/octet-stream' --data-binary "@$AAB" | jq -er .versionCode)" || return 1
+            call PUT "$api/$pkg/edits/$edit/tracks/$TRACK" -H 'Content-Type: application/json' \
+              --data "$(jq -cn --arg t "$TRACK" --arg vc "$vc" --arg s "$status" \
+                '{track: $t, releases: [{versionCodes: [$vc], status: $s}]}')" > /dev/null || return 1
+            call POST "$api/$pkg/edits/$edit:commit" > /dev/null || return 1
+            echo "version code $vc is on the $TRACK track ($status)" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+
+          rm -f "$RUNNER_TEMP/play-error.txt"
+          if publish completed; then
+            exit 0
+          fi
+          err="$(cat "$RUNNER_TEMP/play-error.txt" 2>/dev/null || true)"
+          if grep -qi 'draft app' <<< "$err"; then
+            echo "::notice::the app is still a draft in Play Console, so this release goes up as a draft; roll it out there (Testing → $TRACK)"
+            publish draft
+          elif grep -qiE 'package not found|no application was found' <<< "$err"; then
+            echo "first_upload=true" >> "$GITHUB_OUTPUT"
+            echo "::error::Google Play takes no API upload until the app has had one bundle. Upload this run's play-first-upload artifact by hand once (Play Console → the app → Testing → $TRACK → Create new release), then run this again for later versions"
+            exit 1
+          else
+            echo "::error::upload failed: $err"
+            exit 1
+          fi
+      - name: Keep the signed bundle for the first upload
+        if: failure() && steps.upload.outputs.first_upload == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: play-first-upload
+          path: ${{ steps.sign.outputs.aab }}
+          retention-days: 3
+          if-no-files-found: error
