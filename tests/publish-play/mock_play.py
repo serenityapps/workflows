@@ -86,10 +86,11 @@ class H(BaseHTTPRequestHandler):
         raw = self.body()
         if not self.authed():
             return
-        if path == f"/androidpublisher/v3/applications/{PKG}/edits/edit1/tracks/internal":
+        if path in (f"/androidpublisher/v3/applications/{PKG}/edits/edit1/tracks/internal",
+                    f"/androidpublisher/v3/applications/{PKG}/edits/edit1/tracks/production"):
             rel = json.loads(raw)["releases"][0]
             state["status"] = rel["status"]
-            self.log(f"{rel['versionCodes'][0]} {rel['status']}")
+            self.log(f"{rel['versionCodes'][0]} {rel['status']} {json.loads(raw)['track']}")
             return self.send(200, {})
         self.log("unexpected")
         self.send(404, {"error": {"message": "unexpected path"}})
