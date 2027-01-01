@@ -8,8 +8,9 @@ name: publish-play
 # 2. production (environment `release`, main only, the maintainer must approve): promotes that same version code to
 #    the production track. The run waits on the approval; GitHub keeps it waiting for up to 30 days.
 #
-# Secrets live only in the caller repo's environments (scripts/create-repos.sh in the roadmap repo sets them); callers
-# pass none (no `secrets: inherit`):
+# Secrets live only in the caller repo's environments (scripts/create-repos.sh in the roadmap repo sets them). The caller
+# job must say `secrets: inherit`, because GitHub passes no environment secret to a reusable workflow in another repo
+# without it; the kit's app.yml template does this on the publish-play job only:
 #   release-test: UPLOAD_KEYSTORE (base64 of the .jks, one line), UPLOAD_KEYSTORE_PASSWORD, UPLOAD_KEY_ALIAS,
 #                 UPLOAD_KEY_PASSWORD, PLAY_SERVICE_ACCOUNT_JSON
 #   release:      PLAY_SERVICE_ACCOUNT_JSON (promotion uploads nothing, so the upload key never reaches this job)
